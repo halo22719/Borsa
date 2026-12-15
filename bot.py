@@ -3,25 +3,25 @@ import time
 import logging
 import threading
 from datetime import datetime
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import numpy as np
 import pandas as pd
 import requests
 import yfinance as yf
 
-# Yahoo Finance gereksiz log/warning çıktılarını gizleme
 logging.getLogger('yfinance').setLevel(logging.CRITICAL)
 
 # ==================== Mini Web Sunucusu (Render Keep-Alive) ====================
-class SimpleHTTPRequestHandler(BaseHTTPRequestHandler):
+class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.end_headers()
-        self.wfile.write(b"BIST 100 1H Kelly & Monte Carlo Bot Calisiyor!")
+        self.wfile.write(b"BIST 100 1H Bot Aktif")
 
     def do_HEAD(self):
         self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.end_headers()
 
     def log_message(self, format, *args):
@@ -33,7 +33,7 @@ def run_web_server():
         port = int(port_raw)
     except ValueError:
         port = 8080
-    server = HTTPServer(("0.0.0.0", port), SimpleHTTPRequestHandler)
+    server = ThreadingHTTPServer(("0.0.0.0", port), HealthCheckHandler)
     print(f"Web sunucusu {port} portunda baslatildi.", flush=True)
     server.serve_forever()
 
@@ -42,8 +42,8 @@ TELEGRAM_TOKEN = "8853048772:AAEW22ekJlDBc3EK9pWTiC8plZVm_9RBwas"
 CHAT_ID = "1131754179"
 
 TIMEFRAME = "1h"
-DATA_PERIOD = "60d"
-SCAN_INTERVAL_SEC = 3600  # 1 saat
+DATA_PERIOD = "30d"
+SCAN_INTERVAL_SEC = 1800  # 30 dakika
 
 BIST_HISSELERI = [
     "AEFES.IS", "AGHOL.IS", "AHGAZ.IS", "AKBNK.IS", "AKCNS.IS", "AKFGY.IS", "AKFYE.IS", "AKSA.IS", "AKSEN.IS", "ALARK.IS",
@@ -66,7 +66,6 @@ def send_telegram_message(message):
     except Exception as e:
         print(f"Telegram hatasi: {e}", flush=True)
 
-# ==================== İndikatör Hesaplamaları ====================
 def calculate_atr(df, period=14):
     high = df['High']
     low = df['Low']
@@ -109,15 +108,7 @@ def calculate_adx(df, period=14):
     adx = dx.ewm(alpha=1/period, adjust=False).mean()
     return adx.fillna(0.0)
 
-# ==================== Kelly Kriteri & Monte Carlo ====================
-def calculate_kelly_fraction(returns_series, lookback=120):
-    """
-    Son 'lookback' barlık getirilerden:
-    p = pozitif bar olasılığı
-    b = ortalama kazanç / ortalama kayıp
-    full_kelly = p - (1 - p) / b
-    half_kelly = max(0.0, min(0.25, full_kelly * 0.5))  # Güvenli üst sınır %25
-    """
+def calculate_kelly_fraction(returns_series, lookback=100):
     recent = returns_series.dropna().tail(lookback)
     if len(recent) < 20:
         return 0.0, 0.0, 0.0
@@ -139,24 +130,17 @@ def calculate_kelly_fraction(returns_series, lookback=120):
     half_kelly = max(0.0, min(0.25, full_kelly * 0.5))
     return round(half_kelly * 100, 2), round(win_prob * 100, 1), round(payoff_ratio, 2)
 
-def run_monte_carlo(returns_series, horizon_bars=20, num_sims=1000, seed=42):
-    """
-    Saatlik log/yüzde getirilerden Monte Carlo simülasyonu:
-    - horizon_bars: 20 saatlik (20 bar) ileri projeksiyon
-    - num_sims: 1000 simülasyon yolu
-    """
+def run_monte_carlo(returns_series, horizon_bars=20, num_sims=500, seed=42):
     recent = returns_series.dropna().tail(200).to_numpy(dtype=float)
     if len(recent) < 30:
         return None
 
     rng = np.random.default_rng(seed)
     sampled = rng.choice(recent, size=(num_sims, horizon_bars), replace=True)
-    # Kümülatif getiri yolu: prod(1 + r) - 1
     path_returns = np.prod(1.0 + sampled, axis=1) - 1.0
 
     mean_ret_pct = float(np.mean(path_returns) * 100.0)
     win_rate_pct = float(np.mean(path_returns > 0.0) * 100.0)
-    # %5 alt kuyruk -> %95 güven seviyesinde kötü senaryo (VaR)
     var_95_pct = float(np.percentile(path_returns, 5) * 100.0)
 
     return {
@@ -173,27 +157,26 @@ def clean_data(df):
     df = df.loc[:, ~df.columns.duplicated()]
     return df
 
-# ==================== BİST 1H TARAMA DÖNGÜSÜ ====================
 def scan_bist_1h():
     while True:
         try:
-            print("--- BIST 100 (1H) EMA50 + RSI14 + ADX14 Taramasi Baslatiliyor ---", flush=True)
+            print("--- BIST 100 (1H veri / 30dk dongu) Taramasi Baslatiliyor ---", flush=True)
             scanned_count = 0
             signals_found = 0
             all_returns = []
             kelly_scores = []
 
-            for ticker in BIST_HISSELERI:
+            for idx, ticker in enumerate(BIST_HISSELERI, start=1):
                 try:
                     data_1h = yf.download(ticker, period=DATA_PERIOD, interval=TIMEFRAME, progress=False, threads=False)
                     data_1h = clean_data(data_1h)
 
                     if data_1h.empty or len(data_1h) < 60 or 'Close' not in data_1h.columns:
+                        time.sleep(0.25)
                         continue
 
                     scanned_count += 1
 
-                    # İndikatörler: EMA 50 + RSI 14 + ADX 14 (+ ATR/Hacim/Destek-Direnç)
                     data_1h['EMA50'] = data_1h['Close'].ewm(span=50, adjust=False).mean()
                     data_1h['RSI14'] = calculate_rsi(data_1h, period=14)
                     data_1h['ADX14'] = calculate_adx(data_1h, period=14)
@@ -201,7 +184,7 @@ def scan_bist_1h():
                     data_1h['Vol_SMA20'] = data_1h['Volume'].rolling(window=20).mean()
                     data_1h['Ret'] = data_1h['Close'].pct_change()
 
-                    all_returns.append(data_1h['Ret'].dropna().tail(150))
+                    all_returns.append(data_1h['Ret'].dropna().tail(80))
 
                     last = data_1h.iloc[-1]
                     prev = data_1h.iloc[-2]
@@ -215,6 +198,7 @@ def scan_bist_1h():
                     atr_val = float(last['ATR14'])
 
                     if close_price <= 0 or atr_val <= 0:
+                        time.sleep(0.25)
                         continue
 
                     kelly_pct, win_p, payoff_b = calculate_kelly_fraction(data_1h['Ret'])
@@ -226,7 +210,6 @@ def scan_bist_1h():
                     volume_confirmed = bool(last['Volume'] > last['Vol_SMA20'])
                     adx_trend_ok = adx_val >= 20.0
 
-                    # --- 🟢 1H AL SİNYALİ (EMA 50 + RSI 14 + ADX 14) ---
                     ema50_cross_up = (prev_close <= prev_ema50) and (close_price > ema50_val)
                     rsi_buy_ok = 45.0 <= rsi_val <= 65.0
 
@@ -247,7 +230,6 @@ def scan_bist_1h():
                         )
                         send_telegram_message(message)
 
-                    # --- 🔴 1H SAT SİNYALİ (EMA 50 + RSI 14 + ADX 14) ---
                     ema50_cross_down = (prev_close >= prev_ema50) and (close_price < ema50_val)
                     rsi_sell_ok = 35.0 <= rsi_val <= 55.0
 
@@ -268,15 +250,19 @@ def scan_bist_1h():
                         )
                         send_telegram_message(message)
 
+                    if idx % 25 == 0:
+                        print(f"Ilerleme: {idx}/{len(BIST_HISSELERI)} hisse kontrol edildi.", flush=True)
+
+                    time.sleep(0.25)
                 except Exception:
+                    time.sleep(0.25)
                     continue
 
-            # Genel Piyasa Monte Carlo & Kelly Özeti
             mc_text = "Veri yetersiz"
             avg_kelly_text = "%0.0"
             if all_returns:
                 combined_ret = pd.concat(all_returns, ignore_index=True)
-                mc = run_monte_carlo(combined_ret, horizon_bars=20, num_sims=1000)
+                mc = run_monte_carlo(combined_ret, horizon_bars=20, num_sims=500)
                 if mc:
                     mc_text = (
                         f"Ort. 20s Getiri: `%{mc['mean_pct']}` | "
@@ -295,15 +281,15 @@ def scan_bist_1h():
                 f"🔍 Taranan Hisse: `{scanned_count}` | 🎯 Sinyal: `{signals_found}`\n"
                 f"📈 *Filtreler:* `EMA 50 + RSI 14 + ADX 14 (>=20)`\n"
                 f"🎲 *Kelly:* {avg_kelly_text}\n"
-                f"🎰 *Monte Carlo (1000x20s):* {mc_text}"
+                f"🎰 *Monte Carlo (500x20s):* {mc_text}"
             )
             send_telegram_message(summary_msg)
+            print("--- Tarama tamamlandi, 30 dakika bekleniyor. ---", flush=True)
         except Exception as e:
             print(f"Tarama dongusu hatasi: {e}", flush=True)
 
         time.sleep(SCAN_INTERVAL_SEC)
 
-# ==================== Ana Çalıştırma ====================
 if __name__ == "__main__":
     threading.Thread(target=scan_bist_1h, daemon=True).start()
     run_web_server()
